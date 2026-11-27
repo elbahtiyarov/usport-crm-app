@@ -190,6 +190,12 @@
   .item-row { display: grid; grid-template-columns: 34px 1fr 46px 56px 84px 84px 20px; gap: 6px; align-items: center; }
   .item-row input { padding: 7px 8px; font-size: 13px; }
   .it-sum { font-size: 13px; text-align: right; color: var(--ink-soft); }
+  .it-vat { grid-column: 2 / -1; font-size: 11.5px; color: var(--ink-soft); margin-top: -2px; }
+  .it-vat b { color: var(--ink); font-weight: 600; }
+  .vat-modes { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 12px; }
+  .vat-mode { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; font-size: 13px; cursor: pointer; }
+  .vat-mode input { width: auto; margin: 0; }
+  .vat-mode.active { border-color: var(--red); background: rgba(214,40,40,.06); font-weight: 600; }
   .it-remove { background: none; border: none; color: var(--ink-soft); font-size: 15px; line-height: 1; padding: 4px; }
   .it-remove:hover { color: var(--red); }
   .it-photo-wrap { position: relative; width: 34px; height: 34px; }
@@ -666,7 +672,7 @@
   let messagesPollTimer = null, unreadPollTimer = null;
   let productSearch = '', clientSearch = '';
   let modalItems = [];
-  let modalVatIncluded = false;
+  let modalVatMode = 'none'; // none | included | on_top
   let currentUser = null;
 
   // ---------- API layer ----------
@@ -1210,10 +1216,48 @@
   // ---------- Shared item-row builder ----------
   const VAT_RATE = 16; // стандартная ставка НДС в Казахстане с 1 января 2026
   function computeItemSum(it){ return (Number(it.qty)||0) * (Number(it.price)||0); }
+  const round2 = n => Math.round(n * 100) / 100;
+  // Режимы НДС (те же правила, что в server/vat.js):
+  //  'none' — без НДС; 'included' — цена уже с НДС (НДС «в т.ч.», итог не растёт);
+  //  'on_top' — НДС 16% начисляется сверху
+  const VAT_MODES = [
+    { id: 'none', label: 'Без НДС' },
+    { id: 'included', label: `Цена уже с НДС (в т.ч. НДС ${VAT_RATE}%)` },
+    { id: 'on_top', label: `Начислить НДС ${VAT_RATE}% сверху` }
+  ];
+  function vatModeOf(o){ return o ? (o.vatMode || (o.vatIncluded ? 'on_top' : 'none')) : 'none'; }
+  // Разбивка НДС по одной позиции
+  function itemVatParts(it, mode = modalVatMode, rate = VAT_RATE){
+    const price = Number(it.price)||0, qty = Number(it.qty)||0;
+    if (mode === 'included') {
+      const sumWithVat = round2(qty * price);
+      const vat = round2(sumWithVat * rate / (100 + rate));
+      return { priceWithVat: price, priceNoVat: round2(price / (1 + rate / 100)), sumWithVat, vat, base: round2(sumWithVat - vat) };
+    }
+    if (mode === 'on_top') {
+      const base = qty * price;
+      const sumWithVat = round2(base * (1 + rate / 100));
+      return { priceWithVat: round2(price * (1 + rate / 100)), priceNoVat: price, sumWithVat, vat: round2(sumWithVat - base), base };
+    }
+    return { priceWithVat: price, priceNoVat: price, sumWithVat: round2(qty * price), vat: 0, base: round2(qty * price) };
+  }
+  function itemRowSumText(it){ return fmt(itemVatParts(it).sumWithVat); }
+  function itemRowVatText(it){
+    const v = itemVatParts(it);
+    if (modalVatMode === 'included') return `в т.ч. НДС ${VAT_RATE}%: ${fmt(v.vat)} · цена без НДС: ${fmt(v.priceNoVat)}`;
+    if (modalVatMode === 'on_top') return `Цена с НДС: <b>${fmt(v.priceWithVat)}</b> · НДС ${VAT_RATE}%: ${fmt(v.vat)} · без НДС: ${fmt(v.base)}`;
+    return '';
+  }
+  function refreshItemRow(row, it){
+    row.querySelector('.it-sum').textContent = itemRowSumText(it);
+    const vatEl = row.querySelector('.it-vat');
+    vatEl.innerHTML = itemRowVatText(it);
+    vatEl.style.display = modalVatMode !== 'none' ? '' : 'none';
+  }
   function computeModalBaseTotal(){ return modalItems.reduce((s, it) => s + computeItemSum(it), 0); }
   function computeModalTotal(){
     const base = computeModalBaseTotal();
-    return modalVatIncluded ? Math.round(base * (1 + VAT_RATE / 100) * 100) / 100 : base;
+    return modalVatMode === 'on_top' ? round2(base * (1 + VAT_RATE / 100)) : round2(base);
   }
 
   function itemsRowsHtml(){
@@ -1231,8 +1275,9 @@
         <input type="number" min="1" class="it-qty" value="${it.qty}">
         <input type="text" class="it-unit" list="unitOptions" value="${escapeHtml(it.unit || 'шт')}" title="Единица измерения">
         <input type="number" min="0" class="it-price" value="${it.price}">
-        <div class="it-sum">${fmt(computeItemSum(it))}</div>
+        <div class="it-sum">${itemRowSumText(it)}</div>
         <button type="button" class="it-remove" data-remove="${idx}" title="Удалить">✕</button>
+        <div class="it-vat" style="${modalVatMode !== 'none' ? '' : 'display:none;'}">${itemRowVatText(it)}</div>
       </div>
     `).join('') + `
       <datalist id="unitOptions">
@@ -1245,8 +1290,8 @@
     container.querySelectorAll('.item-row').forEach(row => {
       const idx = Number(row.dataset.idx);
       row.querySelector('.it-name').addEventListener('input', e => { modalItems[idx].name = e.target.value; });
-      row.querySelector('.it-qty').addEventListener('input', e => { modalItems[idx].qty = e.target.value; row.querySelector('.it-sum').textContent = fmt(computeItemSum(modalItems[idx])); updateModalTotalDisplay(); });
-      row.querySelector('.it-price').addEventListener('input', e => { modalItems[idx].price = e.target.value; row.querySelector('.it-sum').textContent = fmt(computeItemSum(modalItems[idx])); updateModalTotalDisplay(); });
+      row.querySelector('.it-qty').addEventListener('input', e => { modalItems[idx].qty = e.target.value; refreshItemRow(row, modalItems[idx]); updateModalTotalDisplay(); });
+      row.querySelector('.it-price').addEventListener('input', e => { modalItems[idx].price = e.target.value; refreshItemRow(row, modalItems[idx]); updateModalTotalDisplay(); });
       row.querySelector('.it-unit').addEventListener('input', e => { modalItems[idx].unit = e.target.value; });
       row.querySelector('.it-remove').addEventListener('click', () => { modalItems.splice(idx, 1); rerenderItemRows(); });
       const photoInput = row.querySelector('.it-photo-input');
@@ -1285,12 +1330,13 @@
     }
     const breakdown = document.getElementById('vatBreakdown');
     if (breakdown) {
-      if (modalVatIncluded) {
-        const base = computeModalBaseTotal();
+      if (modalVatMode !== 'none') {
         const total = computeModalTotal();
-        const vatAmount = Math.round((total - base) * 100) / 100;
+        const vatAmount = round2(total * VAT_RATE / (100 + VAT_RATE));
         breakdown.style.display = '';
-        breakdown.innerHTML = `Без НДС: ${fmt(base)} · НДС ${VAT_RATE}%: ${fmt(vatAmount)}`;
+        breakdown.innerHTML = modalVatMode === 'included'
+          ? `Итог не меняется · в т.ч. НДС ${VAT_RATE}%: <b>${fmt(vatAmount)}</b> · без НДС: ${fmt(round2(total - vatAmount))}`
+          : `Без НДС: ${fmt(round2(total - vatAmount))} · НДС ${VAT_RATE}% сверху: <b>${fmt(vatAmount)}</b>`;
       } else {
         breakdown.style.display = 'none';
       }
@@ -1341,10 +1387,9 @@
         </div>
         <div id="itemsRows" class="items-rows" style="margin-top:10px;">${itemsRowsHtml()}</div>
         <div id="modalDimensions" style="display:none;font-size:12.5px;color:var(--ink-soft);margin-top:8px;"></div>
-        <label style="display:flex;align-items:center;gap:8px;margin-top:12px;font-size:13.5px;cursor:pointer;">
-          <input type="checkbox" id="vatIncludedCheckbox" ${modalVatIncluded?'checked':''} style="width:auto;">
-          Учитывать НДС (${VAT_RATE}%) в итоге
-        </label>
+        <div class="vat-modes" id="vatModes">
+          ${VAT_MODES.map(m => `<label class="vat-mode${modalVatMode===m.id?' active':''}"><input type="radio" name="vatMode" value="${m.id}" ${modalVatMode===m.id?'checked':''}> ${m.label}</label>`).join('')}
+        </div>
         <div id="vatBreakdown" style="display:none;font-size:12.5px;color:var(--ink-soft);margin-top:4px;"></div>
       </div>
     `;
@@ -1354,10 +1399,12 @@
     bindItemsRows();
     updateModalTotalDisplay();
 
-    document.getElementById('vatIncludedCheckbox').addEventListener('change', e => {
-      modalVatIncluded = e.target.checked;
+    document.querySelectorAll('#vatModes input[name="vatMode"]').forEach(r => r.addEventListener('change', e => {
+      modalVatMode = e.target.value;
+      document.querySelectorAll('#vatModes .vat-mode').forEach(l => l.classList.toggle('active', l.querySelector('input').checked));
+      document.querySelectorAll('#itemsRows .item-row').forEach(row => refreshItemRow(row, modalItems[Number(row.dataset.idx)]));
       updateModalTotalDisplay();
-    });
+    }));
 
     const searchInput = document.getElementById('catalogSearch');
     const catalogPick = document.getElementById('catalogPick');
@@ -1473,7 +1520,7 @@
   function openOrderModal(order){
     const isEdit = !!order;
     modalItems = order ? JSON.parse(JSON.stringify(order.items||[])) : [];
-    modalVatIncluded = order ? !!order.vatIncluded : false;
+    modalVatMode = vatModeOf(order);
     renderModal(`
       <h3>${isEdit ? 'Изменить заказ' : 'Новый заказ'}</h3>
       <div class="field"><label>Клиент</label>
@@ -1486,7 +1533,7 @@
       const clientId = getVal('f_client');
       const client = clients.find(c => c.id === clientId);
       const items = modalItems.filter(it => (it.name||'').trim() !== '').map(it => ({ name: it.name.trim(), qty: Number(it.qty)||0, price: Number(it.price)||0, sku: it.sku||'', photoUrl: it.photoUrl||'', weight: it.weight||null, volume: it.volume||null, unit: it.unit||'шт', dealerPrice: it.dealerPrice||null, wholesalePrice: it.wholesalePrice||null, priceWithVat: it.priceWithVat||null }));
-      const data = { clientId: clientId || null, clientName: client ? client.name : 'Без клиента', items, stage: getVal('f_stage'), vatIncluded: modalVatIncluded };
+      const data = { clientId: clientId || null, clientName: client ? client.name : 'Без клиента', items, stage: getVal('f_stage'), vatMode: modalVatMode, vatIncluded: modalVatMode !== 'none' };
       if (isEdit) await updateDoc('orders', order.id, data); else await addDoc('orders', data);
       closeModal();
     });
@@ -1639,7 +1686,7 @@
     const source = doc || copyFrom || null;
     let modalDocType = source ? source.docType : 'kp';
     modalItems = source ? JSON.parse(JSON.stringify(source.items||[])) : (presetOrder ? JSON.parse(JSON.stringify(presetOrder.items||[])) : []);
-    modalVatIncluded = source ? !!source.vatIncluded : (presetOrder ? !!presetOrder.vatIncluded : false);
+    modalVatMode = vatModeOf(source || presetOrder);
     const presetClientId = source ? source.clientId : (presetOrder ? presetOrder.clientId : '');
     const presetOrderId = doc ? doc.orderId : (presetOrder ? presetOrder.id : (copyFrom ? copyFrom.orderId : null));
     const defaultStatus = isEdit ? doc.status : 'draft';
@@ -1665,7 +1712,7 @@
       if (items.length === 0 && type !== 'contract') return alert('Добавьте хотя бы одну позицию');
       const data = {
         docType: type, clientId: clientId || null, clientName: client ? client.name : 'Без клиента', orderId: presetOrderId,
-        items, notes: getVal('f_notes').trim(), status: getVal('f_status'), vatIncluded: modalVatIncluded,
+        items, notes: getVal('f_notes').trim(), status: getVal('f_status'), vatMode: modalVatMode, vatIncluded: modalVatMode !== 'none',
         validUntil: getVal('f_validUntil'), dueDate: getVal('f_dueDate'), shipDate: getVal('f_shipDate'), signDate: getVal('f_signDate')
       };
       if (isEdit) await updateDoc('documents', doc.id, data); else await addDoc('documents', data);
@@ -1697,25 +1744,37 @@
     const hasPhotos = (doc.items||[]).some(it => it.photoUrl);
     const hasDealer = (doc.items||[]).some(it => it.dealerPrice);
     const hasWholesale = (doc.items||[]).some(it => it.wholesalePrice);
-    const hasVat = (doc.items||[]).some(it => it.priceWithVat);
+    const docVatMode = vatModeOf(doc);
+    const docVat = docVatMode !== 'none';
+    const vatIncl = docVatMode === 'included';
+    const docVatRate = doc.vatRate || VAT_RATE;
+    // При «Учитывать НДС» колонка «С НДС» из карточки товара заменяется расчётными колонками НДС по позиции
+    const hasVat = !docVat && (doc.items||[]).some(it => it.priceWithVat);
     const photoTh = hasPhotos ? '<th class="kp-photo-th"></th>' : '';
-    const extraTh = (hasDealer?'<th class="kp-price-th">Дилер</th>':'') + (hasWholesale?'<th class="kp-price-th">Опт</th>':'') + (hasVat?'<th class="kp-price-th">С НДС</th>':'');
-    const totalCols = 5 + (hasPhotos?1:0) + (hasDealer?1:0) + (hasWholesale?1:0) + (hasVat?1:0); // №, Артикул, Наименование, Кол-во, Цена + доп.
+    const extraTh = (hasDealer?'<th class="kp-price-th">Дилер</th>':'') + (hasWholesale?'<th class="kp-price-th">Опт</th>':'') + (hasVat?'<th class="kp-price-th">С НДС</th>':'')
+      + (docVat && !vatIncl ? `<th class="kp-price-th">Цена с НДС</th>` : '')
+      + (docVat ? `<th class="kp-price-th">${vatIncl ? 'в т.ч. НДС' : `НДС ${docVatRate}%`}</th>` : '');
+    const totalCols = 5 + (hasPhotos?1:0) + (hasDealer?1:0) + (hasWholesale?1:0) + (hasVat?1:0) + (vatIncl ? 1 : (docVat ? 2 : 0)); // №, Артикул, Наименование, Кол-во, Цена + доп.
     const rowsHtml = (doc.items||[]).map((it, i) => {
+      const v = itemVatParts(it, docVatMode, docVatRate);
       const extraTd = (hasDealer?`<td class="kp-price-td">${it.dealerPrice?fmt(it.dealerPrice):'—'}</td>`:'')
         + (hasWholesale?`<td class="kp-price-td">${it.wholesalePrice?fmt(it.wholesalePrice):'—'}</td>`:'')
-        + (hasVat?`<td class="kp-price-td">${it.priceWithVat?fmt(it.priceWithVat):'—'}</td>`:'');
-      return `<tr>${hasPhotos ? `<td class="kp-photo-td">${it.photoUrl ? `<img src="${it.photoUrl}" class="kp-item-photo" alt="">` : ''}</td>` : ''}<td class="kp-num-td">${i+1}</td><td class="kp-sku-td">${escapeHtml(it.sku||'—')}</td><td>${escapeHtml(it.name)}</td><td class="kp-qty-td">${it.qty} ${escapeHtml(it.unit||'шт')}</td><td class="kp-price-td">${fmt(it.price)}</td>${extraTd}<td class="kp-sum-td">${fmt(it.qty*it.price)}</td></tr>`;
+        + (hasVat?`<td class="kp-price-td">${it.priceWithVat?fmt(it.priceWithVat):'—'}</td>`:'')
+        + (docVat && !vatIncl ? `<td class="kp-price-td"><b>${fmt(v.priceWithVat)}</b></td>` : '')
+        + (docVat ? `<td class="kp-price-td">${fmt(v.vat)}</td>` : '');
+      return `<tr>${hasPhotos ? `<td class="kp-photo-td">${it.photoUrl ? `<img src="${it.photoUrl}" class="kp-item-photo" alt="">` : ''}</td>` : ''}<td class="kp-num-td">${i+1}</td><td class="kp-sku-td">${escapeHtml(it.sku||'—')}</td><td>${escapeHtml(it.name)}</td><td class="kp-qty-td">${it.qty} ${escapeHtml(it.unit||'шт')}</td><td class="kp-price-td">${vatIncl ? `<b>${fmt(it.price)}</b>` : fmt(it.price)}</td>${extraTd}<td class="kp-sum-td">${fmt(v.sumWithVat)}</td></tr>`;
     }).join('');
     const totalWeight = (doc.items||[]).reduce((s, it) => s + (Number(it.qty)||0) * (Number(it.weight)||0), 0);
     const totalVolume = (doc.items||[]).reduce((s, it) => s + (Number(it.qty)||0) * (Number(it.volume)||0), 0);
     const dimsLine = (totalWeight || totalVolume)
       ? `<p style="font-size:11.5px;color:#666;margin-top:-6px;">Габариты: вес ${totalWeight.toFixed(2)} кг · объём ${totalVolume.toFixed(3)} м³</p>` : '';
-    const vatLine = doc.vatIncluded
-      ? `<p style="font-size:11.5px;color:#666;margin-top:-6px;">Без НДС: ${fmt(doc.baseAmount)} · НДС ${doc.vatRate||16}%: ${fmt(doc.vatAmount)}</p>` : '';
+    const vatLine = docVat
+      ? `<p style="font-size:11.5px;color:#666;margin-top:-6px;">${vatIncl
+          ? `в т.ч. НДС ${docVatRate}%: ${fmt(doc.vatAmount)} · Сумма без НДС: ${fmt(doc.baseAmount)}`
+          : `Без НДС: ${fmt(doc.baseAmount)} · НДС ${docVatRate}%: ${fmt(doc.vatAmount)}`}</p>` : '';
     const itemsTable = (doc.items||[]).length ? `
-      <table class="kp-table"><thead><tr>${photoTh}<th>№</th><th class="kp-sku-th">Артикул</th><th>Наименование</th><th class="kp-qty-th">Кол-во</th><th class="kp-price-th">Цена</th>${extraTh}<th class="kp-sum-th">Сумма</th></tr></thead>
-      <tbody>${rowsHtml}</tbody><tfoot><tr><td colspan="${totalCols}">Итого${doc.vatIncluded?' (с НДС)':''}</td><td>${fmt(doc.amount)}</td></tr></tfoot></table>
+      <table class="kp-table"><thead><tr>${photoTh}<th>№</th><th class="kp-sku-th">Артикул</th><th>Наименование</th><th class="kp-qty-th">Кол-во</th><th class="kp-price-th">${vatIncl ? 'Цена с НДС' : (docVat ? 'Цена без НДС' : 'Цена')}</th>${extraTh}<th class="kp-sum-th">${docVat ? 'Сумма с НДС' : 'Сумма'}</th></tr></thead>
+      <tbody>${rowsHtml}</tbody><tfoot><tr><td colspan="${totalCols}">Итого${docVat?' (с НДС)':''}</td><td>${fmt(doc.amount)}</td></tr></tfoot></table>
       ${vatLine}
       ${dimsLine}` : '';
 

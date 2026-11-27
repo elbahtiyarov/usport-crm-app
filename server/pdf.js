@@ -24,6 +24,7 @@ const DOC_META = {
   contract: { title: 'Договор поставки', prefix: 'ДГ' }
 };
 
+const { VAT_RATE, lineVat } = require('./vat');
 function fmt(n) { return Number(n || 0).toLocaleString('ru-RU') + ' ₸'; }
 function fmtDate(d) { return d ? new Date(d).toLocaleDateString('ru-RU') : ''; }
 
@@ -34,7 +35,7 @@ function localFilePath(url) {
   return null;
 }
 
-function contractTemplate(companyName, clientName, amount, directorName, licenseNumber) {
+function contractTemplate(companyName, clientName, amount, directorName, licenseNumber, vatAmount = null, vatRate = VAT_RATE) {
   const director = directorName ? `, в лице директора ${directorName}` : '';
   const basis = directorName
     ? (licenseNumber ? `, действующего на основании Талона № ${licenseNumber}` : ', действующего на основании Устава')
@@ -46,7 +47,7 @@ function contractTemplate(companyName, clientName, amount, directorName, license
 1.2. Поставка отпускается со склада поставщика.
 
 2. СТОИМОСТЬ ДОГОВОРА И ПОРЯДОК РАСЧЕТОВ
-2.1. Общая стоимость Договора формируется из общих сумм, предусмотренных в Приложениях к настоящему Договору, и составляет ${fmt(amount)}.
+2.1. Общая стоимость Договора формируется из общих сумм, предусмотренных в Приложениях к настоящему Договору, и составляет ${fmt(amount)}${vatAmount != null ? `, в том числе НДС ${vatRate}% — ${fmt(vatAmount)}` : ''}.
 2.2. Оплата производится в национальной валюте Республики Казахстан – «тенге».
 2.3. Общая стоимость Договора включает материалы и все расходы Исполнителя, необходимые для надлежащего исполнения своих обязательств по Договору и указаны в Приложении к настоящему Договору.
 2.4. Оплата за поставляемый Товар производится в течение 3 календарных дней после подписания Договора в порядке _____________
@@ -211,12 +212,20 @@ function generateDocumentPdf({ doc, client, settings }) {
       const items = doc.items || [];
       const hasDealer = items.some(it => it.dealerPrice);
       const hasWholesale = items.some(it => it.wholesalePrice);
-      const hasVat = items.some(it => it.priceWithVat);
-      const priceColsCount = 1 + (hasDealer?1:0) + (hasWholesale?1:0) + (hasVat?1:0);
-      const priceW = priceColsCount > 1 ? 50 : 72;
-      const sumW = priceColsCount > 1 ? 68 : 82;
-      const skuW = priceColsCount > 2 ? 58 : 62;
-      const colQty = 58;
+      const vatMode = doc.vatMode || (doc.vatIncluded ? 'on_top' : 'none');
+      const docVat = vatMode !== 'none';
+      const vatIncl = vatMode === 'included';
+      const vatRate = doc.vatRate || VAT_RATE;
+      const vatParts = it => lineVat(it, vatMode, vatRate);
+      // При «Учитывать НДС» колонка «С НДС» из карточки товара заменяется расчётными колонками
+      const hasVat = !docVat && items.some(it => it.priceWithVat);
+      // «сверху»: Без НДС | С НДС | НДС;  «в т.ч.»: Цена с НДС | в т.ч. НДС
+      const priceColsCount = 1 + (hasDealer?1:0) + (hasWholesale?1:0) + (hasVat?1:0) + (vatIncl ? 1 : (docVat ? 2 : 0));
+      const dense = priceColsCount >= 4;
+      const priceW = dense ? 52 : (priceColsCount > 1 ? 56 : 72);
+      const sumW = priceColsCount > 1 ? 66 : 82;
+      const skuW = priceColsCount > 2 ? 54 : 62;
+      const colQty = dense ? 44 : 58;
       const colPhoto = hasPhotos ? 30 : 0;
       const colName = contentWidth - colPhoto - skuW - colQty - priceW * priceColsCount - sumW;
 
@@ -225,11 +234,13 @@ function generateDocumentPdf({ doc, client, settings }) {
         { key: 'sku', w: skuW, label: 'Артикул' },
         { key: 'name', w: colName, label: 'Наименование' },
         { key: 'qty', w: colQty, label: 'Кол-во', align: 'center' },
-        { key: 'price', w: priceW, label: 'Цена', align: 'right' },
+        { key: 'price', w: priceW, label: vatIncl ? 'Цена с НДС' : (docVat ? 'Без НДС' : 'Цена'), align: 'right' },
         ...(hasDealer ? [{ key: 'dealerPrice', w: priceW, label: 'Дилер', align: 'right' }] : []),
         ...(hasWholesale ? [{ key: 'wholesalePrice', w: priceW, label: 'Опт', align: 'right' }] : []),
         ...(hasVat ? [{ key: 'priceWithVat', w: priceW, label: 'С НДС', align: 'right' }] : []),
-        { key: 'sum', w: sumW, label: 'Сумма', align: 'right' }
+        ...(docVat && !vatIncl ? [{ key: 'calcPriceWithVat', w: priceW, label: 'С НДС', align: 'right' }] : []),
+        ...(docVat ? [{ key: 'calcVat', w: priceW, label: vatIncl ? `в т.ч. НДС` : `НДС ${vatRate}%`, align: 'right' }] : []),
+        { key: 'sum', w: sumW, label: docVat ? 'Сумма с НДС' : 'Сумма', align: 'right' }
       ].filter(c => c.w > 0);
 
       function colX(idx) {
@@ -238,14 +249,23 @@ function generateDocumentPdf({ doc, client, settings }) {
         return x;
       }
 
+      // Уменьшает шрифт (до 6pt), пока текст не влезет в ширину — чтобы суммы не переносились
+      function fitFontSize(text, width, size) {
+        let fs = size;
+        while (fs > 6 && pdf.fontSize(fs).widthOfString(String(text)) > width) fs -= 0.25;
+        return fs;
+      }
+
       function drawTableHeader() {
         const y = pdf.y;
         const h = 20;
         pdf.rect(left, y, contentWidth, h).fill(NAVY);
-        pdf.font('bold').fontSize(priceColsCount > 1 ? 7.5 : 8.5).fillColor('#FFFFFF');
+        pdf.font('bold').fontSize(dense ? 7 : (priceColsCount > 1 ? 7.5 : 8.5)).fillColor('#FFFFFF');
+        const headSize = dense ? 7 : (priceColsCount > 1 ? 7.5 : 8.5);
         cols.forEach((c, i) => {
           if (c.key === 'photo') return;
-          pdf.text(c.label, colX(i) + 4, y + 7, { width: c.w - 8, align: c.align || 'left', lineBreak: false });
+          pdf.fontSize(fitFontSize(c.label, c.w - 8, headSize))
+            .text(c.label, colX(i) + 4, y + 7, { width: c.w - 8, align: c.align || 'left', lineBreak: false });
         });
         pdf.y = y + h;
       }
@@ -285,10 +305,15 @@ function generateDocumentPdf({ doc, client, settings }) {
               : c.key === 'dealerPrice' ? (it.dealerPrice ? fmt(it.dealerPrice) : '—')
               : c.key === 'wholesalePrice' ? (it.wholesalePrice ? fmt(it.wholesalePrice) : '—')
               : c.key === 'priceWithVat' ? (it.priceWithVat ? fmt(it.priceWithVat) : '—')
-              : fmt((Number(it.qty) || 0) * (Number(it.price) || 0));
-            const isPriceCol = ['price','dealerPrice','wholesalePrice','priceWithVat','sum'].includes(c.key);
+              : c.key === 'calcPriceWithVat' ? fmt(vatParts(it).priceWithVat)
+              : c.key === 'calcVat' ? fmt(vatParts(it).vat)
+              : fmt(docVat ? vatParts(it).sumWithVat : (Number(it.qty) || 0) * (Number(it.price) || 0));
+            const isPriceCol = ['price','dealerPrice','wholesalePrice','priceWithVat','calcPriceWithVat','calcVat','sum'].includes(c.key);
             const noWrap = isPriceCol || c.key === 'qty';
-            pdf.font(c.key === 'sku' ? 'bold' : 'regular').fontSize(isPriceCol && priceColsCount > 1 ? 8 : (c.key === 'qty' ? 8.5 : 9)).fillColor(c.key === 'sku' ? SOFT : INK)
+            let fs = isPriceCol && priceColsCount > 1 ? (dense ? 7.5 : 8) : (c.key === 'qty' ? 8.5 : 9);
+            pdf.font(c.key === 'sku' || c.key === 'calcPriceWithVat' || (vatIncl && c.key === 'price') ? 'bold' : 'regular');
+            if (noWrap) fs = fitFontSize(val, w, fs);
+            pdf.fontSize(fs).fillColor(c.key === 'sku' ? SOFT : INK)
               .text(val, x, rowY + 6, { width: w, align: c.align || 'left', lineBreak: noWrap ? false : true });
           });
 
@@ -301,15 +326,21 @@ function generateDocumentPdf({ doc, client, settings }) {
         const totalY = pdf.y + 4;
         pdf.moveTo(left, totalY).lineTo(right, totalY).lineWidth(1.5).strokeColor(NAVY).stroke();
         pdf.font('bold').fontSize(11).fillColor(NAVY)
-          .text(doc.vatIncluded ? 'Итого (с НДС)' : 'Итого', colX(cols.length - 2) - 100, totalY + 6, { width: 100, align: 'right' });
-        pdf.font('bold').fontSize(priceColsCount > 1 ? 9.5 : 11).fillColor(NAVY)
-          .text(fmt(doc.amount), colX(cols.length - 1) + 6, totalY + 6, { width: cols[cols.length - 1].w - 10, align: 'right', lineBreak: false });
+          .text(docVat ? 'Итого (с НДС)' : 'Итого', right - 120 - 4 - 110, totalY + 6, { width: 100, align: 'right' });
+        // Итоговая сумма может быть шире последней колонки — даём ей место левее, в одну строку
+        const totalText = fmt(doc.amount);
+        pdf.font('bold');
+        const totalW = 120;
+        pdf.fontSize(fitFontSize(totalText, totalW, priceColsCount > 1 ? 10 : 11)).fillColor(NAVY)
+          .text(totalText, right - totalW - 4, totalY + 6, { width: totalW, align: 'right', lineBreak: false });
         pdf.x = left;
         pdf.y = totalY + 26;
 
-        if (doc.vatIncluded) {
+        if (docVat) {
           pdf.font('regular').fontSize(9).fillColor(SOFT)
-            .text(`Без НДС: ${fmt(doc.baseAmount)} · НДС ${doc.vatRate||16}%: ${fmt(doc.vatAmount)}`, left, pdf.y, { width: contentWidth });
+            .text(vatIncl
+              ? `в т.ч. НДС ${vatRate}%: ${fmt(doc.vatAmount)} · Сумма без НДС: ${fmt(doc.baseAmount)}`
+              : `Без НДС: ${fmt(doc.baseAmount)} · НДС ${vatRate}%: ${fmt(doc.vatAmount)}`, left, pdf.y, { width: contentWidth });
           pdf.x = left;
           pdf.moveDown(0.5);
         }
@@ -346,7 +377,7 @@ function generateDocumentPdf({ doc, client, settings }) {
         ensureSpace(40);
         pdf.x = left;
         pdf.font('regular').fontSize(9.5).fillColor(INK)
-          .text(doc.notes || contractTemplate(settings.name || 'USPORT', doc.clientName, doc.amount, settings.directorName, settings.licenseNumber), left, pdf.y, { width: contentWidth });
+          .text(doc.notes || contractTemplate(settings.name || 'USPORT', doc.clientName, doc.amount, settings.directorName, settings.licenseNumber, docVat ? doc.vatAmount : null, vatRate), left, pdf.y, { width: contentWidth });
         pdf.x = left;
         pdf.moveDown(0.8);
 

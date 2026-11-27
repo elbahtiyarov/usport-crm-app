@@ -209,6 +209,16 @@ UPDATE products SET vat_rate = 16, price_with_vat = ROUND(price * 1.16, 2)
 ALTER TABLE orders ADD COLUMN IF NOT EXISTS vat_included BOOLEAN NOT NULL DEFAULT false;
 ALTER TABLE documents ADD COLUMN IF NOT EXISTS vat_included BOOLEAN NOT NULL DEFAULT false;
 
+-- Режим НДС вместо одной галочки:
+--   'none'     — без НДС;
+--   'included' — цена уже с НДС, НДС выделяется «в том числе» (итог не растёт);
+--   'on_top'   — НДС 16% начисляется сверху (как старая галочка).
+-- vat_included оставлен для совместимости и = (vat_mode <> 'none').
+ALTER TABLE orders ADD COLUMN IF NOT EXISTS vat_mode TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE documents ADD COLUMN IF NOT EXISTS vat_mode TEXT NOT NULL DEFAULT 'none';
+UPDATE orders SET vat_mode = 'on_top' WHERE vat_included AND vat_mode = 'none';
+UPDATE documents SET vat_mode = 'on_top' WHERE vat_included AND vat_mode = 'none';
+
 -- Номер регистрационного документа ИП (талон/лицензия) — используется во
 -- вступительной части типового текста договора поставки.
 ALTER TABLE settings ADD COLUMN IF NOT EXISTS license_number TEXT;
