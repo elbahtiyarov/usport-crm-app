@@ -2,6 +2,7 @@
 // без диалога печати браузера. Шрифт DejaVu Sans зашит в проект
 // (server/fonts/), поддерживает кириллицу и знак ₸.
 const PDFDocument = require('pdfkit');
+const sharp = require('sharp');
 const fs = require('fs');
 const path = require('path');
 
@@ -132,7 +133,31 @@ function contractTemplate(companyName, clientName, amount, directorName, license
 //       dueDate, shipDate, signDate, items:[{sku,name,qty,price,photoUrl}], createdAt}
 // client: {requisites} | null
 // settings: {name, legalAddress, phone, email, requisites, logoUrl}
-function generateDocumentPdf({ doc, client, settings }) {
+// PDFKit понимает только JPEG и PNG. Фото в других форматах (WebP, HEIC с
+// телефона, GIF, картинки из Excel) заранее переводим в PNG через sharp —
+// иначе такое фото молча не попадало в PDF.
+async function loadItemImages(items) {
+  const images = new Map();
+  for (const it of items) {
+    const url = it.photoUrl;
+    if (!url || images.has(url)) continue;
+    const p = localFilePath(url);
+    if (!p || !fs.existsSync(p)) continue;
+    try {
+      const buf = fs.readFileSync(p);
+      const isJpeg = buf[0] === 0xFF && buf[1] === 0xD8;
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47;
+      images.set(url, (isJpeg || isPng) ? buf
+        : await sharp(buf).rotate().resize(400, 400, { fit: 'inside', withoutEnlargement: true }).png().toBuffer());
+    } catch (e) {
+      console.error('Фото не удалось подготовить для PDF:', url, e.message);
+    }
+  }
+  return images;
+}
+
+async function generateDocumentPdf({ doc, client, settings }) {
+  const itemImages = await loadItemImages(doc.items || []);
   return new Promise((resolve, reject) => {
     try {
       const meta = DOC_META[doc.docType] || DOC_META.kp;
@@ -210,15 +235,17 @@ function generateDocumentPdf({ doc, client, settings }) {
       // ---------- Таблица позиций (обёрнуто в функцию — для договора
       // вызывается позже, после текста и первой подписи, как «Приложение №1») ----------
       const items = doc.items || [];
-      const hasDealer = items.some(it => it.dealerPrice);
-      const hasWholesale = items.some(it => it.wholesalePrice);
+      // Документ уходит клиенту: показываем только выбранную цену.
+      // Дилерская/оптовая/«с НДС» из карточки товара — внутренние, в КП/счёт не выводим.
+      const hasDealer = false;
+      const hasWholesale = false;
       const vatMode = doc.vatMode || (doc.vatIncluded ? 'on_top' : 'none');
       const docVat = vatMode !== 'none';
       const vatIncl = vatMode === 'included';
       const vatRate = doc.vatRate || VAT_RATE;
       const vatParts = it => lineVat(it, vatMode, vatRate);
       // При «Учитывать НДС» колонка «С НДС» из карточки товара заменяется расчётными колонками
-      const hasVat = !docVat && items.some(it => it.priceWithVat);
+      const hasVat = false;
       // «сверху»: Без НДС | С НДС | НДС;  «в т.ч.»: Цена с НДС | в т.ч. НДС
       const priceColsCount = 1 + (hasDealer?1:0) + (hasWholesale?1:0) + (hasVat?1:0) + (vatIncl ? 1 : (docVat ? 2 : 0));
       const dense = priceColsCount >= 4;
@@ -226,7 +253,7 @@ function generateDocumentPdf({ doc, client, settings }) {
       const sumW = priceColsCount > 1 ? 66 : 82;
       const skuW = priceColsCount > 2 ? 54 : 62;
       const colQty = dense ? 44 : 58;
-      const colPhoto = hasPhotos ? 30 : 0;
+      const colPhoto = hasPhotos ? 56 : 0;
       const colName = contentWidth - colPhoto - skuW - colQty - priceW * priceColsCount - sumW;
 
       const cols = [
@@ -251,9 +278,9 @@ function generateDocumentPdf({ doc, client, settings }) {
 
       // Уменьшает шрифт (до 6pt), пока текст не влезет в ширину — чтобы суммы не переносились
       function fitFontSize(text, width, size) {
-        let fs = size;
-        while (fs > 6 && pdf.fontSize(fs).widthOfString(String(text)) > width) fs -= 0.25;
-        return fs;
+        let sz = size;
+        while (sz > 6 && pdf.fontSize(sz).widthOfString(String(text)) > width) sz -= 0.25;
+        return sz;
       }
 
       function drawTableHeader() {
@@ -284,7 +311,7 @@ function generateDocumentPdf({ doc, client, settings }) {
         items.forEach((it, i) => {
           pdf.font('regular').fontSize(9);
           const nameH = pdf.heightOfString(it.name || '', { width: cols.find(c => c.key === 'name').w - 12 });
-          const rowH = Math.max(24, nameH + 10, colPhoto ? 34 : 0);
+          const rowH = Math.max(24, nameH + 10, colPhoto ? 56 : 0);
           ensureSpace(rowH);
 
           const rowY = pdf.y;
@@ -294,8 +321,11 @@ function generateDocumentPdf({ doc, client, settings }) {
             const x = colX(ci) + 6;
             const w = c.w - 10;
             if (c.key === 'photo') {
-              const p = localFilePath(it.photoUrl);
-              if (p) { try { if (fs.existsSync(p)) pdf.image(p, colX(ci) + 3, rowY + 3, { fit: [colPhoto - 6, rowH - 6] }); } catch (e) {} }
+              const img = itemImages.get(it.photoUrl);
+              if (img) {
+                try { pdf.image(img, colX(ci) + 3, rowY + 3, { fit: [colPhoto - 6, rowH - 6], align: 'center', valign: 'center' }); }
+                catch (e) { console.error('Фото не вставилось в PDF:', it.photoUrl, e.message); }
+              }
               return;
             }
             const val = c.key === 'sku' ? (it.sku || '—')
@@ -310,10 +340,10 @@ function generateDocumentPdf({ doc, client, settings }) {
               : fmt(docVat ? vatParts(it).sumWithVat : (Number(it.qty) || 0) * (Number(it.price) || 0));
             const isPriceCol = ['price','dealerPrice','wholesalePrice','priceWithVat','calcPriceWithVat','calcVat','sum'].includes(c.key);
             const noWrap = isPriceCol || c.key === 'qty';
-            let fs = isPriceCol && priceColsCount > 1 ? (dense ? 7.5 : 8) : (c.key === 'qty' ? 8.5 : 9);
+            let cellFont = isPriceCol && priceColsCount > 1 ? (dense ? 7.5 : 8) : (c.key === 'qty' ? 8.5 : 9);
             pdf.font(c.key === 'sku' || c.key === 'calcPriceWithVat' || (vatIncl && c.key === 'price') ? 'bold' : 'regular');
-            if (noWrap) fs = fitFontSize(val, w, fs);
-            pdf.fontSize(fs).fillColor(c.key === 'sku' ? SOFT : INK)
+            if (noWrap) cellFont = fitFontSize(val, w, cellFont);
+            pdf.fontSize(cellFont).fillColor(c.key === 'sku' ? SOFT : INK)
               .text(val, x, rowY + 6, { width: w, align: c.align || 'left', lineBreak: noWrap ? false : true });
           });
 

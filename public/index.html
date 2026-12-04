@@ -420,14 +420,14 @@
     }
     .kp-table td { border: 1px solid #D8DCE3; padding: 8px 10px; }
     .kp-table th { white-space: nowrap; }
-    .kp-photo-th, .kp-photo-td { width: 44px; }
+    .kp-photo-th, .kp-photo-td { width: 64px; }
     .kp-num-td { width: 34px; color: #888; }
     .kp-sku-th, .kp-sku-td { width: 90px; }
     .kp-sku-td { color: #666; font-family: 'Barlow Condensed', Arial, sans-serif; font-weight: 600; letter-spacing: 0.02em; }
     .kp-qty-th, .kp-qty-td { text-align: center; width: 92px; white-space: nowrap; }
     .kp-price-th, .kp-price-td { text-align: right; width: 72px; white-space: nowrap; }
     .kp-sum-th, .kp-sum-td { text-align: right; width: 88px; white-space: nowrap; }
-    .kp-item-photo { width: 32px; height: 32px; object-fit: cover; border-radius: 4px; display: block; }
+    .kp-item-photo { width: 56px; height: 56px; object-fit: contain; border-radius: 4px; display: block; }
     .kp-table tbody tr:nth-child(even) td { background: #F7F8FA !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     .kp-table tfoot td {
       font-weight: 700; font-size: 13.5px; border-top: 2px solid #14294D; border-bottom: none;
@@ -1742,14 +1742,15 @@
     const companyLine = [settings.legalAddress, settings.phone, settings.email].filter(Boolean).map(escapeHtml).join(' · ');
 
     const hasPhotos = (doc.items||[]).some(it => it.photoUrl);
-    const hasDealer = (doc.items||[]).some(it => it.dealerPrice);
-    const hasWholesale = (doc.items||[]).some(it => it.wholesalePrice);
+    // Документ уходит клиенту: только выбранная цена, без дилерской/оптовой/«с НДС» из карточки товара
+    const hasDealer = false;
+    const hasWholesale = false;
     const docVatMode = vatModeOf(doc);
     const docVat = docVatMode !== 'none';
     const vatIncl = docVatMode === 'included';
     const docVatRate = doc.vatRate || VAT_RATE;
     // При «Учитывать НДС» колонка «С НДС» из карточки товара заменяется расчётными колонками НДС по позиции
-    const hasVat = !docVat && (doc.items||[]).some(it => it.priceWithVat);
+    const hasVat = false;
     const photoTh = hasPhotos ? '<th class="kp-photo-th"></th>' : '';
     const extraTh = (hasDealer?'<th class="kp-price-th">Дилер</th>':'') + (hasWholesale?'<th class="kp-price-th">Опт</th>':'') + (hasVat?'<th class="kp-price-th">С НДС</th>':'')
       + (docVat && !vatIncl ? `<th class="kp-price-th">Цена с НДС</th>` : '')
